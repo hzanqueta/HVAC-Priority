@@ -1,0 +1,8 @@
+# OS / editor
+.DS_Store
+Thumbs.db
+*.log
+
+# Project management docs — not relevant to users of the automation
+open_issues.md
+phase_map.md
