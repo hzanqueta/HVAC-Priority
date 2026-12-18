@@ -6,3 +6,8 @@ Thumbs.db
 # Project management docs — not relevant to users of the automation
 open_issues.md
 phase_map.md
+
+# PM System docs (internal) and local backups
+docs/PM System/
+*.bak-*
+

@@ -20,7 +20,9 @@ description: >
   via hvac_action == 'cooling'. Solo branches exit their measurement wait early
   if the OTHER zone starts calling cooling too, allowing prompt transition into
   the dual-demand priority cycle. Manual override via
-  input_boolean.hvac_priority_override. Setpoints clamped to device
+  input_boolean.hvac_priority_override (shared with "HVAC Priority Heating";
+  override restores only zones whose COOLING suppression flag is on, avoiding
+  a race that could write a heat-suppressed target_temp_low back). Setpoints clamped to device
   min/max_temp. target_temp_low preserved untouched on both zones.
 triggers:
   - trigger: state
@@ -37,6 +39,9 @@ triggers:
     attribute: target_temp_high
   - trigger: state
     entity_id: input_boolean.hvac_priority_override
+  - trigger: state
+    entity_id: input_boolean.occupancy_mode
+    to: "on"
   - trigger: homeassistant
     event: start
   - trigger: time_pattern
@@ -60,6 +65,9 @@ actions:
             state: "on"
         sequence:
           - if:
+              - condition: state
+                entity_id: input_boolean.upstairs_suppression_active
+                state: "on"
               - condition: template
                 value_template: "{{ state_attr('climate.upstairs', 'preset_mode') != 'eco' }}"
             then:
@@ -73,6 +81,9 @@ actions:
             target:
               entity_id: input_boolean.upstairs_suppression_active
           - if:
+              - condition: state
+                entity_id: input_boolean.living_room_suppression_active
+                state: "on"
               - condition: template
                 value_template: "{{ state_attr('climate.living_room', 'preset_mode') != 'eco' }}"
             then:
@@ -103,177 +114,235 @@ actions:
                        and states('input_boolean.hvac_priority_override') == 'off' }}
               sequence:
                 - variables:
-                    up_rate: >-
-                      {{ states('input_number.upstairs_cooling_rate') |
-                      float(0.33) }}
-                    p1_start_temp: >-
-                      {{ states('sensor.upstairs_temperature') |
-                      float(state_attr('climate.upstairs', 'current_temperature') | float(up_baseline)) }}
-                    p1_start_time: "{{ as_timestamp(now()) }}"
-                    p1_degrees_over: >
-                      {{ [ (states('sensor.upstairs_temperature') |
-                      float(state_attr('climate.upstairs', 'current_temperature') | float(up_baseline))) - up_baseline, 0.1] | max }}
-                    p1_est_minutes: >
-                      {{ [[ (p1_degrees_over / (up_rate if up_rate > 0 else
-                      0.33)), 3] | max, 10] | min }}
-                - if:
-                    - condition: template
-                      value_template: "{{ state_attr('climate.upstairs', 'preset_mode') != 'eco' }}"
-                  then:
-                    - action: climate.set_temperature
-                      target:
-                        entity_id: climate.upstairs
-                      data:
-                        target_temp_high: "{{ [[up_baseline, up_min] | max, up_max] | min }}"
-                        target_temp_low: "{{ up_low }}"
-                - action: input_boolean.turn_off
-                  target:
-                    entity_id: input_boolean.upstairs_suppression_active
-                - alias: "Suprimir Living Room (Upstairs Prioritário)"
-                  if:
-                    - condition: template
-                      value_template: "{{ state_attr('climate.living_room', 'preset_mode') != 'eco' }}"
-                  then:
-                    - action: climate.set_temperature
-                      target:
-                        entity_id: climate.living_room
-                      data:
-                        target_temp_high: "{{ [[down_baseline + 2, down_min] | max, down_max] | min }}"
-                        target_temp_low: "{{ down_low }}"
-                - action: input_boolean.turn_on
-                  target:
-                    entity_id: input_boolean.living_room_suppression_active
-                - alias: "Aguardar Fim da Prioridade do Upstairs"
-                  wait_template: >
-                    {{ state_attr('climate.upstairs', 'hvac_action') !=
-                    'cooling'
-                       or state_attr('climate.living_room', 'hvac_action') != 'cooling'
-                       or states('input_boolean.hvac_priority_override') == 'on' }}
-                  timeout: "{{ (p1_est_minutes * 60) | int }}"
-                  continue_on_timeout: true
-                - variables:
-                    p1_elapsed_min: "{{ ((as_timestamp(now()) - p1_start_time | float) / 60) }}"
-                    p1_end_temp: >-
-                      {{ states('sensor.upstairs_temperature') |
-                      float(state_attr('climate.upstairs', 'current_temperature') | float(up_baseline)) }}
-                    p1_delta: "{{ p1_start_temp - p1_end_temp }}"
-                - if:
-                    - condition: template
-                      value_template: "{{ p1_elapsed_min >= 1 }}"
-                  then:
-                    - action: persistent_notification.create
-                      data:
-                        notification_id: hvac_debug_p1
-                        title: "HVAC Debug - Suprimir Living Room (Upstairs Prioritário)"
-                        message: >
-                          elapsed_min={{ p1_elapsed_min }} delta={{ p1_delta }}
-                          start_temp={{ p1_start_temp }} end_temp={{ p1_end_temp }}
-                          rate_antes={{ up_rate }}
-                - if:
-                    - condition: template
-                      value_template: "{{ p1_elapsed_min >= 1 and p1_delta > 0 }}"
-                  then:
-                    - variables:
-                        p1_measured_rate: "{{ p1_delta / p1_elapsed_min }}"
-                        p1_new_rate: >
-                          {{ [[ (0.2 * p1_measured_rate) + (0.8 * up_rate),
-                          0.05] | max, 2.0] | min }}
-                    - action: input_number.set_value
-                      target:
-                        entity_id: input_number.upstairs_cooling_rate
-                      data:
-                        value: "{{ p1_new_rate }}"
-                - if:
-                    - condition: template
-                      value_template: "{{ state_attr('climate.living_room', 'preset_mode') != 'eco' }}"
-                  then:
-                    - action: climate.set_temperature
-                      target:
-                        entity_id: climate.living_room
-                      data:
-                        target_temp_high: "{{ [[down_baseline, down_min] | max, down_max] | min }}"
-                        target_temp_low: "{{ down_low }}"
-                - action: input_boolean.turn_off
-                  target:
-                    entity_id: input_boolean.living_room_suppression_active
-                - delay:
-                    minutes: 1
-                - alias: "Verificar Disputa Ainda Ativa (Antes da Fase 3)"
-                  if:
-                    - condition: template
-                      value_template: >
-                        {{ state_attr('climate.upstairs', 'hvac_action') == 'cooling'
-                           and state_attr('climate.living_room', 'hvac_action') == 'cooling'
-                           and states('input_boolean.hvac_priority_override') == 'off' }}
-                  then:
-                    - variables:
-                        down_rate: >-
-                          {{ states('input_number.living_room_cooling_rate') |
-                          float(0.33) }}
-                        p3_start_temp: >-
-                          {{ states('sensor.living_room_temperature') |
-                          float(state_attr('climate.living_room', 'current_temperature') | float(down_baseline)) }}
-                        p3_start_time: "{{ as_timestamp(now()) }}"
-                        p3_degrees_over: >
-                          {{ [ (states('sensor.living_room_temperature') |
-                          float(state_attr('climate.living_room', 'current_temperature') | float(down_baseline))) - down_baseline, 0.1] | max }}
-                        p3_est_minutes: >
-                          {{ [[ (p3_degrees_over / (down_rate if down_rate > 0 else
-                          0.33)), 2] | max, 6] | min }}
-                    - alias: "Suprimir Upstairs (Living Room Prioritário)"
-                      if:
+                    living_room_first: >
+                      {{ is_state('input_boolean.occupancy_mode', 'on')
+                         and (as_timestamp(now()) - as_timestamp(states.input_boolean.occupancy_mode.last_changed)) < 7200 }}
+                - choose:
+                    - alias: "Living Room Prioritário (Retorno a Casa)"
+                      conditions:
                         - condition: template
-                          value_template: "{{ state_attr('climate.upstairs', 'preset_mode') != 'eco' }}"
-                      then:
-                        - action: climate.set_temperature
-                          target:
-                            entity_id: climate.upstairs
-                          data:
-                            target_temp_high: "{{ [[up_baseline + 2, up_min] | max, up_max] | min }}"
-                            target_temp_low: "{{ up_low }}"
-                    - action: input_boolean.turn_on
-                      target:
-                        entity_id: input_boolean.upstairs_suppression_active
-                    - alias: "Aguardar Fim da Prioridade do Living Room"
-                      wait_template: >
-                        {{ state_attr('climate.living_room', 'hvac_action') !=
-                        'cooling'
-                           or state_attr('climate.upstairs', 'hvac_action') != 'cooling'
-                           or states('input_boolean.hvac_priority_override') == 'on' }}
-                      timeout: "{{ (p3_est_minutes * 60) | int }}"
-                      continue_on_timeout: true
-                    - variables:
-                        p3_elapsed_min: "{{ ((as_timestamp(now()) - p3_start_time | float) / 60) }}"
-                        p3_end_temp: >-
-                          {{ states('sensor.living_room_temperature') |
-                          float(state_attr('climate.living_room', 'current_temperature') | float(down_baseline)) }}
-                        p3_delta: "{{ p3_start_temp - p3_end_temp }}"
-                    - if:
-                        - condition: template
-                          value_template: "{{ p3_elapsed_min >= 1 }}"
-                      then:
-                        - action: persistent_notification.create
-                          data:
-                            notification_id: hvac_debug_p3
-                            title: "HVAC Debug - Suprimir Upstairs (Living Room Prioritário)"
-                            message: >
-                              elapsed_min={{ p3_elapsed_min }} delta={{ p3_delta }}
-                              start_temp={{ p3_start_temp }} end_temp={{ p3_end_temp }}
-                              rate_antes={{ down_rate }}
-                    - if:
-                        - condition: template
-                          value_template: "{{ p3_elapsed_min >= 1 and p3_delta > 0 }}"
-                      then:
+                          value_template: "{{ living_room_first }}"
+                      sequence:
                         - variables:
-                            p3_measured_rate: "{{ p3_delta / p3_elapsed_min }}"
-                            p3_new_rate: >
-                              {{ [[ (0.2 * p3_measured_rate) + (0.8 * down_rate),
-                              0.05] | max, 2.0] | min }}
-                        - action: input_number.set_value
+                            down_rate: "{{ states('input_number.living_room_cooling_rate') | float(0.33) }}"
+                            pA_start_temp: >-
+                              {{ states('sensor.living_room_temperature') |
+                              float(state_attr('climate.living_room', 'current_temperature') | float(down_baseline)) }}
+                            pA_start_time: "{{ as_timestamp(now()) }}"
+                            pA_degrees_over: >
+                              {{ [ (states('sensor.living_room_temperature') |
+                              float(state_attr('climate.living_room', 'current_temperature') | float(down_baseline))) - down_baseline, 0.1] | max }}
+                        - variables:
+                            pA_est_minutes: >
+                              {{ [[ (pA_degrees_over / (down_rate if down_rate > 0 else 0.33)), 2] | max, 6] | min }}
+                        - if:
+                            - condition: template
+                              value_template: "{{ state_attr('climate.living_room', 'preset_mode') != 'eco' }}"
+                          then:
+                            - action: climate.set_temperature
+                              target:
+                                entity_id: climate.living_room
+                              data:
+                                target_temp_high: "{{ [[down_baseline, down_min] | max, down_max] | min }}"
+                                target_temp_low: "{{ down_low }}"
+                        - action: input_boolean.turn_off
                           target:
-                            entity_id: input_number.living_room_cooling_rate
-                          data:
-                            value: "{{ p3_new_rate }}"
+                            entity_id: input_boolean.living_room_suppression_active
+                        - alias: "Suprimir Upstairs (Living Room Prioritário - Retorno)"
+                          if:
+                            - condition: template
+                              value_template: "{{ state_attr('climate.upstairs', 'preset_mode') != 'eco' }}"
+                          then:
+                            - action: climate.set_temperature
+                              target:
+                                entity_id: climate.upstairs
+                              data:
+                                target_temp_high: >
+                                  {{ [ [ [states('sensor.upstairs_temperature') | float(up_baseline) + 1,
+                                          up_baseline + 2] | max,
+                                         up_min] | max,
+                                       up_max] | min }}
+                                target_temp_low: "{{ up_low }}"
+                        - action: input_boolean.turn_on
+                          target:
+                            entity_id: input_boolean.upstairs_suppression_active
+                        - alias: "Aguardar Fim da Prioridade do Living Room (Retorno)"
+                          wait_template: >
+                            {{ state_attr('climate.living_room', 'hvac_action') != 'cooling'
+                               or state_attr('climate.upstairs', 'hvac_action') != 'cooling'
+                               or states('input_boolean.hvac_priority_override') == 'on' }}
+                          timeout: "{{ (pA_est_minutes * 60) | int }}"
+                          continue_on_timeout: true
+                        - variables:
+                            pA_elapsed_min: "{{ ((as_timestamp(now()) - pA_start_time | float) / 60) }}"
+                            pA_end_temp: >-
+                              {{ states('sensor.living_room_temperature') |
+                              float(state_attr('climate.living_room', 'current_temperature') | float(down_baseline)) }}
+                        - variables:
+                            pA_delta: "{{ pA_start_temp - pA_end_temp }}"
+                        - if:
+                            - condition: template
+                              value_template: "{{ pA_elapsed_min >= 1 }}"
+                          then:
+                            - action: persistent_notification.create
+                              data:
+                                notification_id: hvac_debug_pA
+                                title: "HVAC Debug - Living Room Prioritário (Retorno)"
+                                message: >
+                                  elapsed_min={{ pA_elapsed_min }} delta={{ pA_delta }}
+                                  start_temp={{ pA_start_temp }} end_temp={{ pA_end_temp }}
+                                  rate_antes={{ down_rate }}
+                        - if:
+                            - condition: template
+                              value_template: "{{ pA_elapsed_min >= 1 and pA_delta > 0 }}"
+                          then:
+                            - variables:
+                                pA_measured_rate: "{{ pA_delta / pA_elapsed_min }}"
+                            - variables:
+                                pA_new_rate: >
+                                  {{ [[ (0.2 * pA_measured_rate) + (0.8 * down_rate), 0.05] | max, 2.0] | min }}
+                            - action: input_number.set_value
+                              target:
+                                entity_id: input_number.living_room_cooling_rate
+                              data:
+                                value: "{{ pA_new_rate }}"
+                        - if:
+                            - condition: template
+                              value_template: "{{ state_attr('climate.upstairs', 'preset_mode') != 'eco' }}"
+                          then:
+                            - action: climate.set_temperature
+                              target:
+                                entity_id: climate.upstairs
+                              data:
+                                target_temp_high: "{{ [[up_baseline, up_min] | max, up_max] | min }}"
+                                target_temp_low: "{{ up_low }}"
+                        - action: input_boolean.turn_off
+                          target:
+                            entity_id: input_boolean.upstairs_suppression_active
+                        - delay:
+                            minutes: 1
+                        - alias: "Verificar Disputa Ainda Ativa - Fase B (Upstairs)"
+                          if:
+                            - condition: template
+                              value_template: >
+                                {{ state_attr('climate.upstairs', 'hvac_action') == 'cooling'
+                                   and state_attr('climate.living_room', 'hvac_action') == 'cooling'
+                                   and states('input_boolean.hvac_priority_override') == 'off' }}
+                          then:
+                            - variables:
+                                up_rate: "{{ states('input_number.upstairs_cooling_rate') | float(0.33) }}"
+                                pB_start_temp: >-
+                                  {{ states('sensor.upstairs_temperature') |
+                                  float(state_attr('climate.upstairs', 'current_temperature') | float(up_baseline)) }}
+                                pB_start_time: "{{ as_timestamp(now()) }}"
+                                pB_degrees_over: >
+                                  {{ [ (states('sensor.upstairs_temperature') |
+                                  float(state_attr('climate.upstairs', 'current_temperature') | float(up_baseline))) - up_baseline, 0.1] | max }}
+                            - variables:
+                                pB_est_minutes: >
+                                  {{ [[ (pB_degrees_over / (up_rate if up_rate > 0 else 0.33)), 3] | max, 10] | min }}
+                            - if:
+                                - condition: template
+                                  value_template: "{{ state_attr('climate.upstairs', 'preset_mode') != 'eco' }}"
+                              then:
+                                - action: climate.set_temperature
+                                  target:
+                                    entity_id: climate.upstairs
+                                  data:
+                                    target_temp_high: "{{ [[up_baseline, up_min] | max, up_max] | min }}"
+                                    target_temp_low: "{{ up_low }}"
+                            - action: input_boolean.turn_off
+                              target:
+                                entity_id: input_boolean.upstairs_suppression_active
+                            - alias: "Suprimir Living Room (Upstairs Prioritário - Fase B)"
+                              if:
+                                - condition: template
+                                  value_template: "{{ state_attr('climate.living_room', 'preset_mode') != 'eco' }}"
+                              then:
+                                - action: climate.set_temperature
+                                  target:
+                                    entity_id: climate.living_room
+                                  data:
+                                    target_temp_high: >
+                                      {{ [ [ [states('sensor.living_room_temperature') | float(down_baseline) + 1,
+                                              down_baseline + 2] | max,
+                                             down_min] | max,
+                                           down_max] | min }}
+                                    target_temp_low: "{{ down_low }}"
+                            - action: input_boolean.turn_on
+                              target:
+                                entity_id: input_boolean.living_room_suppression_active
+                            - alias: "Aguardar Fim da Prioridade do Upstairs (Fase B)"
+                              wait_template: >
+                                {{ state_attr('climate.upstairs', 'hvac_action') != 'cooling'
+                                   or state_attr('climate.living_room', 'hvac_action') != 'cooling'
+                                   or states('input_boolean.hvac_priority_override') == 'on' }}
+                              timeout: "{{ (pB_est_minutes * 60) | int }}"
+                              continue_on_timeout: true
+                            - variables:
+                                pB_elapsed_min: "{{ ((as_timestamp(now()) - pB_start_time | float) / 60) }}"
+                                pB_end_temp: >-
+                                  {{ states('sensor.upstairs_temperature') |
+                                  float(state_attr('climate.upstairs', 'current_temperature') | float(up_baseline)) }}
+                            - variables:
+                                pB_delta: "{{ pB_start_temp - pB_end_temp }}"
+                            - if:
+                                - condition: template
+                                  value_template: "{{ pB_elapsed_min >= 1 }}"
+                              then:
+                                - action: persistent_notification.create
+                                  data:
+                                    notification_id: hvac_debug_pB
+                                    title: "HVAC Debug - Upstairs Prioritário (Fase B)"
+                                    message: >
+                                      elapsed_min={{ pB_elapsed_min }} delta={{ pB_delta }}
+                                      start_temp={{ pB_start_temp }} end_temp={{ pB_end_temp }}
+                                      rate_antes={{ up_rate }}
+                            - if:
+                                - condition: template
+                                  value_template: "{{ pB_elapsed_min >= 1 and pB_delta > 0 }}"
+                              then:
+                                - variables:
+                                    pB_measured_rate: "{{ pB_delta / pB_elapsed_min }}"
+                                - variables:
+                                    pB_new_rate: >
+                                      {{ [[ (0.2 * pB_measured_rate) + (0.8 * up_rate), 0.05] | max, 2.0] | min }}
+                                - action: input_number.set_value
+                                  target:
+                                    entity_id: input_number.upstairs_cooling_rate
+                                  data:
+                                    value: "{{ pB_new_rate }}"
+                            - if:
+                                - condition: template
+                                  value_template: "{{ state_attr('climate.living_room', 'preset_mode') != 'eco' }}"
+                              then:
+                                - action: climate.set_temperature
+                                  target:
+                                    entity_id: climate.living_room
+                                  data:
+                                    target_temp_high: "{{ [[down_baseline, down_min] | max, down_max] | min }}"
+                                    target_temp_low: "{{ down_low }}"
+                            - action: input_boolean.turn_off
+                              target:
+                                entity_id: input_boolean.living_room_suppression_active
+                            - delay:
+                                minutes: 1
+                  default:
+                    - variables:
+                        up_rate: >-
+                          {{ states('input_number.upstairs_cooling_rate') |
+                          float(0.33) }}
+                        p1_start_temp: >-
+                          {{ states('sensor.upstairs_temperature') |
+                          float(state_attr('climate.upstairs', 'current_temperature') | float(up_baseline)) }}
+                        p1_start_time: "{{ as_timestamp(now()) }}"
+                        p1_degrees_over: >
+                          {{ [ (states('sensor.upstairs_temperature') |
+                          float(state_attr('climate.upstairs', 'current_temperature') | float(up_baseline))) - up_baseline, 0.1] | max }}
+                    - variables:
+                        p1_est_minutes: >
+                          {{ [[ (p1_degrees_over / (up_rate if up_rate > 0 else
+                          0.33)), 3] | max, 10] | min }}
                     - if:
                         - condition: template
                           value_template: "{{ state_attr('climate.upstairs', 'preset_mode') != 'eco' }}"
@@ -287,8 +356,179 @@ actions:
                     - action: input_boolean.turn_off
                       target:
                         entity_id: input_boolean.upstairs_suppression_active
+                    - alias: "Suprimir Living Room (Upstairs Prioritário)"
+                      if:
+                        - condition: template
+                          value_template: "{{ state_attr('climate.living_room', 'preset_mode') != 'eco' }}"
+                      then:
+                        - action: climate.set_temperature
+                          target:
+                            entity_id: climate.living_room
+                          data:
+                            target_temp_high: >
+                              {{ [ [ [states('sensor.living_room_temperature') | float(down_baseline) + 1,
+                                      down_baseline + 2] | max,
+                                     down_min] | max,
+                                   down_max] | min }}
+                            target_temp_low: "{{ down_low }}"
+                    - action: input_boolean.turn_on
+                      target:
+                        entity_id: input_boolean.living_room_suppression_active
+                    - alias: "Aguardar Fim da Prioridade do Upstairs"
+                      wait_template: >
+                        {{ state_attr('climate.upstairs', 'hvac_action') !=
+                        'cooling'
+                           or state_attr('climate.living_room', 'hvac_action') != 'cooling'
+                           or states('input_boolean.hvac_priority_override') == 'on' }}
+                      timeout: "{{ (p1_est_minutes * 60) | int }}"
+                      continue_on_timeout: true
+                    - variables:
+                        p1_elapsed_min: "{{ ((as_timestamp(now()) - p1_start_time | float) / 60) }}"
+                        p1_end_temp: >-
+                          {{ states('sensor.upstairs_temperature') |
+                          float(state_attr('climate.upstairs', 'current_temperature') | float(up_baseline)) }}
+                    - variables:
+                        p1_delta: "{{ p1_start_temp - p1_end_temp }}"
+                    - if:
+                        - condition: template
+                          value_template: "{{ p1_elapsed_min >= 1 }}"
+                      then:
+                        - action: persistent_notification.create
+                          data:
+                            notification_id: hvac_debug_p1
+                            title: "HVAC Debug - Suprimir Living Room (Upstairs Prioritário)"
+                            message: >
+                              elapsed_min={{ p1_elapsed_min }} delta={{ p1_delta }}
+                              start_temp={{ p1_start_temp }} end_temp={{ p1_end_temp }}
+                              rate_antes={{ up_rate }}
+                    - if:
+                        - condition: template
+                          value_template: "{{ p1_elapsed_min >= 1 and p1_delta > 0 }}"
+                      then:
+                        - variables:
+                            p1_measured_rate: "{{ p1_delta / p1_elapsed_min }}"
+                        - variables:
+                            p1_new_rate: >
+                              {{ [[ (0.2 * p1_measured_rate) + (0.8 * up_rate),
+                              0.05] | max, 2.0] | min }}
+                        - action: input_number.set_value
+                          target:
+                            entity_id: input_number.upstairs_cooling_rate
+                          data:
+                            value: "{{ p1_new_rate }}"
+                    - if:
+                        - condition: template
+                          value_template: "{{ state_attr('climate.living_room', 'preset_mode') != 'eco' }}"
+                      then:
+                        - action: climate.set_temperature
+                          target:
+                            entity_id: climate.living_room
+                          data:
+                            target_temp_high: "{{ [[down_baseline, down_min] | max, down_max] | min }}"
+                            target_temp_low: "{{ down_low }}"
+                    - action: input_boolean.turn_off
+                      target:
+                        entity_id: input_boolean.living_room_suppression_active
                     - delay:
                         minutes: 1
+                    - alias: "Verificar Disputa Ainda Ativa (Antes da Fase 3)"
+                      if:
+                        - condition: template
+                          value_template: >
+                            {{ state_attr('climate.upstairs', 'hvac_action') == 'cooling'
+                               and state_attr('climate.living_room', 'hvac_action') == 'cooling'
+                               and states('input_boolean.hvac_priority_override') == 'off' }}
+                      then:
+                        - variables:
+                            down_rate: >-
+                              {{ states('input_number.living_room_cooling_rate') |
+                              float(0.33) }}
+                            p3_start_temp: >-
+                              {{ states('sensor.living_room_temperature') |
+                              float(state_attr('climate.living_room', 'current_temperature') | float(down_baseline)) }}
+                            p3_start_time: "{{ as_timestamp(now()) }}"
+                            p3_degrees_over: >
+                              {{ [ (states('sensor.living_room_temperature') |
+                              float(state_attr('climate.living_room', 'current_temperature') | float(down_baseline))) - down_baseline, 0.1] | max }}
+                        - variables:
+                            p3_est_minutes: >
+                              {{ [[ (p3_degrees_over / (down_rate if down_rate > 0 else
+                              0.33)), 2] | max, 6] | min }}
+                        - alias: "Suprimir Upstairs (Living Room Prioritário)"
+                          if:
+                            - condition: template
+                              value_template: "{{ state_attr('climate.upstairs', 'preset_mode') != 'eco' }}"
+                          then:
+                            - action: climate.set_temperature
+                              target:
+                                entity_id: climate.upstairs
+                              data:
+                                target_temp_high: >
+                                  {{ [ [ [states('sensor.upstairs_temperature') | float(up_baseline) + 1,
+                                          up_baseline + 2] | max,
+                                         up_min] | max,
+                                       up_max] | min }}
+                                target_temp_low: "{{ up_low }}"
+                        - action: input_boolean.turn_on
+                          target:
+                            entity_id: input_boolean.upstairs_suppression_active
+                        - alias: "Aguardar Fim da Prioridade do Living Room"
+                          wait_template: >
+                            {{ state_attr('climate.living_room', 'hvac_action') !=
+                            'cooling'
+                               or state_attr('climate.upstairs', 'hvac_action') != 'cooling'
+                               or states('input_boolean.hvac_priority_override') == 'on' }}
+                          timeout: "{{ (p3_est_minutes * 60) | int }}"
+                          continue_on_timeout: true
+                        - variables:
+                            p3_elapsed_min: "{{ ((as_timestamp(now()) - p3_start_time | float) / 60) }}"
+                            p3_end_temp: >-
+                              {{ states('sensor.living_room_temperature') |
+                              float(state_attr('climate.living_room', 'current_temperature') | float(down_baseline)) }}
+                        - variables:
+                            p3_delta: "{{ p3_start_temp - p3_end_temp }}"
+                        - if:
+                            - condition: template
+                              value_template: "{{ p3_elapsed_min >= 1 }}"
+                          then:
+                            - action: persistent_notification.create
+                              data:
+                                notification_id: hvac_debug_p3
+                                title: "HVAC Debug - Suprimir Upstairs (Living Room Prioritário)"
+                                message: >
+                                  elapsed_min={{ p3_elapsed_min }} delta={{ p3_delta }}
+                                  start_temp={{ p3_start_temp }} end_temp={{ p3_end_temp }}
+                                  rate_antes={{ down_rate }}
+                        - if:
+                            - condition: template
+                              value_template: "{{ p3_elapsed_min >= 1 and p3_delta > 0 }}"
+                          then:
+                            - variables:
+                                p3_measured_rate: "{{ p3_delta / p3_elapsed_min }}"
+                            - variables:
+                                p3_new_rate: >
+                                  {{ [[ (0.2 * p3_measured_rate) + (0.8 * down_rate),
+                                  0.05] | max, 2.0] | min }}
+                            - action: input_number.set_value
+                              target:
+                                entity_id: input_number.living_room_cooling_rate
+                              data:
+                                value: "{{ p3_new_rate }}"
+                        - if:
+                            - condition: template
+                              value_template: "{{ state_attr('climate.upstairs', 'preset_mode') != 'eco' }}"
+                          then:
+                            - action: climate.set_temperature
+                              target:
+                                entity_id: climate.upstairs
+                              data:
+                                target_temp_high: "{{ [[up_baseline, up_min] | max, up_max] | min }}"
+                                target_temp_low: "{{ up_low }}"
+                        - action: input_boolean.turn_off
+                          target:
+                            entity_id: input_boolean.upstairs_suppression_active
+                        - delay:
+                            minutes: 1
           - if:
               - condition: template
                 value_template: "{{ state_attr('climate.upstairs', 'preset_mode') != 'eco' }}"
@@ -359,6 +599,7 @@ actions:
               ou_end_temp: >-
                 {{ states('sensor.upstairs_temperature') |
                 float(state_attr('climate.upstairs', 'current_temperature') | float(up_baseline)) }}
+          - variables:
               ou_delta: "{{ ou_start_temp - ou_end_temp }}"
           - if:
               - condition: template
@@ -378,6 +619,7 @@ actions:
             then:
               - variables:
                   ou_measured_rate: "{{ ou_delta / ou_elapsed_min }}"
+              - variables:
                   ou_new_rate: >
                     {{ [[ (0.2 * ou_measured_rate) + (0.8 * ou_rate), 0.05] |
                     max, 2.0] | min }}
@@ -432,6 +674,7 @@ actions:
               od_end_temp: >-
                 {{ states('sensor.living_room_temperature') |
                 float(state_attr('climate.living_room', 'current_temperature') | float(down_baseline)) }}
+          - variables:
               od_delta: "{{ od_start_temp - od_end_temp }}"
           - if:
               - condition: template
@@ -451,6 +694,7 @@ actions:
             then:
               - variables:
                   od_measured_rate: "{{ od_delta / od_elapsed_min }}"
+              - variables:
                   od_new_rate: >
                     {{ [[ (0.2 * od_measured_rate) + (0.8 * od_rate), 0.05] |
                     max, 2.0] | min }}
