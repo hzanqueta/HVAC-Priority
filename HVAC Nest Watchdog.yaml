@@ -1,0 +1,43 @@
+alias: HVAC Nest Data Watchdog
+description: >
+  Detects frozen Nest data in Home Assistant (issue #20). If neither Nest
+  temperature sensor nor either Nest thermostat has reported anything for 3
+  hours, posts a persistent notification and reloads the Nest integration
+  once. A broken Pub/Sub event stream (e.g. an invalid topic) leaves the
+  entities "loaded" with no error while their values freeze, and Home
+  Assistant then only refreshes them on restart or reload - which silently
+  feeds stale data to the HVAC Priority automations. Uses last_reported, so
+  any report counts, even one that repeats the same value. The template
+  trigger fires once when the data turns stale; after a reload it can fire
+  again 3 hours later if the stream is still broken.
+triggers:
+  - trigger: template
+    value_template: >
+      {% set ns = namespace(fresh=false) %}
+      {% for e in ['sensor.upstairs_temperature', 'sensor.living_room_temperature',
+                   'climate.upstairs', 'climate.living_room'] %}
+        {% if states[e] is not none
+              and (now() - states[e].last_reported).total_seconds() < 10800 %}
+          {% set ns.fresh = true %}
+        {% endif %}
+      {% endfor %}
+      {{ not ns.fresh }}
+conditions: []
+actions:
+  - action: persistent_notification.create
+    data:
+      notification_id: hvac_nest_stale
+      title: "Nest sem dados novos há 3 h"
+      message: >
+        Nenhum sensor ou termostato Nest reportou nada nas últimas 3 horas
+        (upstairs: {{ as_local(states.sensor.upstairs_temperature.last_reported).strftime('%m-%d %H:%M') }},
+        living room: {{ as_local(states.sensor.living_room_temperature.last_reported).strftime('%m-%d %H:%M') }}).
+        Provável falha no fluxo de eventos (Pub/Sub). Recarregando a integração
+        Nest uma vez. Se repetir: conferir o tópico no Device Access Console e
+        fazer Reconfigure da integração Google Nest (issue #20).
+  - action: homeassistant.reload_config_entry
+    continue_on_error: true
+    target:
+      entity_id: climate.upstairs
+mode: single
+max_exceeded: silent

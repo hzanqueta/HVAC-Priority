@@ -22,6 +22,10 @@ description: >
   branch restores only zones whose HEAT flag is on. Eco guard on every
   set_temperature. Issue #18 instrumentation: solo-branch exit reason and
   dual-demand start written to input_text.hvac_priority_event_log (history).
+  Mode queued (max 2): a trigger arriving mid-run is queued and re-evaluates
+  right after the run ends (issue #18). Solo branches stop at entry when the
+  other zone is already calling, so the queued run enters the dual-demand
+  cycle (issue #21).
 triggers:
   - trigger: state
     entity_id: climate.upstairs
@@ -391,6 +395,20 @@ actions:
           - action: input_boolean.turn_off
             target:
               entity_id: input_boolean.upstairs_heat_suppression_active
+          - alias: "Guarda #21 - Living Room Ja Chamando"
+            if:
+              - condition: state
+                entity_id: climate.living_room
+                attribute: hvac_action
+                state: heating
+            then:
+              - action: input_text.set_value
+                continue_on_error: true
+                target:
+                  entity_id: input_text.hvac_priority_event_log
+                data:
+                  value: "{{ now().strftime('%m-%d %H:%M:%S') }} heat solo_up fim motivo=outra_zona_ja_chamando"
+              - stop: "Living room ja chamando na entrada do branch solo (#21) - o run enfileirado reavalia como Disputa Dupla"
           - wait_for_trigger:
               - trigger: template
                 value_template: "{{ state_attr('climate.upstairs', 'hvac_action') != 'heating' }}"
@@ -471,6 +489,20 @@ actions:
           - action: input_boolean.turn_off
             target:
               entity_id: input_boolean.living_room_heat_suppression_active
+          - alias: "Guarda #21 - Upstairs Ja Chamando"
+            if:
+              - condition: state
+                entity_id: climate.upstairs
+                attribute: hvac_action
+                state: heating
+            then:
+              - action: input_text.set_value
+                continue_on_error: true
+                target:
+                  entity_id: input_text.hvac_priority_event_log
+                data:
+                  value: "{{ now().strftime('%m-%d %H:%M:%S') }} heat solo_lr fim motivo=outra_zona_ja_chamando"
+              - stop: "Upstairs ja chamando na entrada do branch solo (#21) - o run enfileirado reavalia como Disputa Dupla"
           - wait_for_trigger:
               - trigger: template
                 value_template: "{{ state_attr('climate.living_room', 'hvac_action') != 'heating' }}"
@@ -545,6 +577,8 @@ actions:
                 {{ state_attr('climate.living_room', 'target_temp_low') }} (baseline
                 esperado ~{{ down_baseline }}). Verificar manualmente e corrigir via
                 climate.set_temperature se necessário.
-mode: single
+mode: queued
+max: 2
+max_exceeded: silent
 trace:
   stored_traces: 300

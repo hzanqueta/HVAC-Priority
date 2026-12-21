@@ -6,8 +6,9 @@ Two Home Assistant automations that manage zone priority for a dual-zone HVAC sy
 |---|---|---|---|
 | HVAC Priority | `HVAC Priority Automation.yaml` | `hvac_action == 'cooling'` | Upstairs first (living room first for 2 h after returning home) |
 | HVAC Priority Heating | `HVAC Priority Heating.yaml` | `hvac_action == 'heating'` | Living room first (fixed) |
+| HVAC Nest Data Watchdog | `HVAC Nest Watchdog.yaml` | Freshness of the Nest data | — (support) |
 
-Both run side by side all year; each one only acts on its own demand.
+Both priority automations run side by side all year; each one only acts on its own demand. The watchdog is optional but recommended (see below).
 
 ## Features
 
@@ -20,6 +21,12 @@ Both run side by side all year; each one only acts on its own demand.
 - **Stuck suppression alert** — persistent notification if a suppression flag stays on after demand ends
 - **Decimal temperature source** — physical Nest temperature sensors, with the thermostat's whole-degree `current_temperature` as fallback
 - **Key-order-independent variables** — no `variables` block reads another key of the same block, so the config keeps working when a tool saves it with its keys reordered
+- **Queued triggers** — `mode: queued`, `max: 2`: a trigger that arrives while a run is in progress waits (at most one) and re-evaluates the state as soon as the run ends, instead of being dropped
+- **Single-zone entry guard** — if the other zone is already calling when a single-zone phase starts (both thermostats updated milliseconds apart), the run stops and the queued run enters the dual-demand cycle right away
+
+### Nest data watchdog
+
+A broken Nest event stream (for example, an invalid Pub/Sub topic) leaves the integration "loaded" with no error while every value freezes, and both priority automations then act on stale data. The watchdog fires when none of the two temperature sensors and two thermostats has reported anything for 3 hours: it posts a persistent notification (`hvac_nest_stale`) and reloads the Nest integration once. If the notification keeps coming back, check the Pub/Sub topic in the Google Device Access Console and reconfigure the Google Nest integration.
 
 ### Cooling
 

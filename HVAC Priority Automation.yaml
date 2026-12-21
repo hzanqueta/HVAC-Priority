@@ -24,6 +24,10 @@ description: >
   override restores only zones whose COOLING suppression flag is on, avoiding
   a race that could write a heat-suppressed target_temp_low back). Setpoints clamped to device
   min/max_temp. target_temp_low preserved untouched on both zones.
+  Mode queued (max 2): a trigger arriving mid-run is queued and re-evaluates
+  right after the run ends (issue #18). Solo branches stop at entry when the
+  other zone is already calling, so the queued run enters the dual-demand
+  cycle (issue #21).
 triggers:
   - trigger: state
     entity_id: climate.upstairs
@@ -581,6 +585,14 @@ actions:
           - action: input_boolean.turn_off
             target:
               entity_id: input_boolean.upstairs_suppression_active
+          - alias: "Guarda #21 - Living Room Ja Chamando"
+            if:
+              - condition: state
+                entity_id: climate.living_room
+                attribute: hvac_action
+                state: cooling
+            then:
+              - stop: "Living room ja chamando na entrada do branch solo (#21) - o run enfileirado reavalia como Disputa Dupla"
           - wait_for_trigger:
               - trigger: template
                 value_template: "{{ state_attr('climate.upstairs', 'hvac_action') != 'cooling' }}"
@@ -656,6 +668,14 @@ actions:
           - action: input_boolean.turn_off
             target:
               entity_id: input_boolean.living_room_suppression_active
+          - alias: "Guarda #21 - Upstairs Ja Chamando"
+            if:
+              - condition: state
+                entity_id: climate.upstairs
+                attribute: hvac_action
+                state: cooling
+            then:
+              - stop: "Upstairs ja chamando na entrada do branch solo (#21) - o run enfileirado reavalia como Disputa Dupla"
           - wait_for_trigger:
               - trigger: template
                 value_template: "{{ state_attr('climate.living_room', 'hvac_action') != 'cooling' }}"
@@ -723,6 +743,8 @@ actions:
                 {{ state_attr('climate.living_room', 'target_temp_high') }} (baseline
                 esperado ~{{ down_baseline }}). Verificar manualmente e corrigir via
                 climate.set_temperature se necessário.
-mode: single
+mode: queued
+max: 2
+max_exceeded: silent
 trace:
   stored_traces: 300
